@@ -3325,6 +3325,46 @@ def _build_service_path_dirs(project_root: Path | None = None) -> list[str]:
     return candidates
 
 
+def _is_persistent_launchd_path(path: str) -> bool:
+    """Return whether a shell PATH entry is safe to bake into launchd.
+
+    launchd outlives the invoking terminal, so Codex/ChatGPT runtime paths and
+    relative entries can become dangling or point at a different process on
+    the next login. Keep only existing absolute directories and explicitly
+    reject the known ephemeral runtime prefixes.
+    """
+    if not path or path == ".":
+        return False
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        return False
+    raw = str(candidate)
+    transient_markers = (
+        "/codex.system/",
+        "/.codex/tmp/",
+        "/.cache/codex-runtimes/",
+        "/Applications/ChatGPT.app/",
+    )
+    if any(marker in raw for marker in transient_markers):
+        return False
+    try:
+        return candidate.is_dir()
+    except OSError:
+        return False
+
+
+def _persistent_launchd_path_dirs(entries: list[str]) -> list[str]:
+    """Filter, normalize and deduplicate PATH entries for a launchd plist."""
+    result: list[str] = []
+    for entry in entries:
+        if not _is_persistent_launchd_path(entry):
+            continue
+        normalized = str(Path(entry).expanduser())
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
 def _stable_service_working_dir() -> str:
     """Return a WorkingDirectory that will not disappear out from under systemd.
 
@@ -4746,8 +4786,12 @@ def generate_launchd_plist() -> str:
     # so it's explicitly in PATH even if the user's shell PATH changes later.
     priority_dirs = _build_service_path_dirs()
     _append_node_dir_for_service(priority_dirs)
+    # The invoking shell's PATH is a snapshot of one terminal session, but the
+    # plist it lands in survives reboots. Drop relative and already-dangling
+    # entries plus the known ephemeral runtime prefixes so the baked PATH stays
+    # valid at the next login. See _is_persistent_launchd_path().
     sane_path = ":".join(
-        dict.fromkeys(
+        _persistent_launchd_path_dirs(
             priority_dirs + [p for p in os.environ.get("PATH", "").split(":") if p]
         )
     )
