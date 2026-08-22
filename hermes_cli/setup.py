@@ -33,6 +33,40 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 _DOCS_BASE = "https://hermes-agent.nousresearch.com/docs"
 
 
+def _configure_stdio_error_handling() -> None:
+    """Keep interactive prompts alive when a terminal emits bad text bytes.
+
+    The wizard is a long sequence of questions; a terminal that hands Python
+    an undecodable byte partway through would otherwise raise out of
+    ``input()`` and abort the whole run, discarding every answer given so
+    far. Decoding with ``errors="replace"`` turns that byte into U+FFFD and
+    lets the prompt re-ask instead.
+    """
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (OSError, ValueError):
+            # Some wrapped streams cannot be reconfigured after first use.
+            pass
+
+
+_configure_stdio_error_handling()
+
+
+def _clean_yes_no_answer(value: str) -> str:
+    """Normalize a yes/no answer after lossy terminal decoding.
+
+    ``errors="replace"`` can leave U+FFFD next to an otherwise valid answer
+    (``"y�"``); dropping it keeps that readable as ``y`` rather than
+    falling through to the re-ask branch.
+    """
+    return value.replace("�", "").strip().lower()
+
+
 def _model_config_dict(config: Dict[str, Any]) -> Dict[str, Any]:
     current_model = config.get("model")
     if isinstance(current_model, dict):
@@ -217,6 +251,12 @@ def prompt(question: str, default: str = None, password: bool = False) -> str:
 
         cleaned = _sanitize_pasted_input(value)
         return cleaned.strip() or default or ""
+    except UnicodeDecodeError:
+        # A stream we could not reconfigure still raised. Fall back to the
+        # default rather than aborting the wizard mid-run.
+        print()
+        print_warning("Input contained invalid text bytes. Please try again.")
+        return default or ""
     except (KeyboardInterrupt, EOFError):
         print()
         sys.exit(1)
@@ -315,11 +355,16 @@ def prompt_yes_no(question: str, default: bool = True) -> bool:
 
     while True:
         try:
-            value = (
+            value = _clean_yes_no_answer(
                 input(color(f"{question} [{default_str}]: ", Colors.YELLOW))
-                .strip()
-                .lower()
             )
+        except UnicodeDecodeError:
+            # Re-ask: unlike prompt(), a yes/no question is cheap to repeat
+            # and silently taking the default here could enable something the
+            # user meant to decline.
+            print()
+            print_warning("Input contained invalid text bytes. Please try again.")
+            continue
         except KeyboardInterrupt:
             print()
             sys.exit(1)
