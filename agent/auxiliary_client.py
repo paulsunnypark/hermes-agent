@@ -1462,6 +1462,28 @@ def _scoped_key_env(name: str) -> str:
     return (os.getenv(name) or "").strip()
 
 
+def _env_source_suppressed(provider: str, env_var: str) -> bool:
+    """Whether the user removed a provider's ``env:<VAR>`` credential source.
+
+    ``hermes auth remove`` cannot unset a variable in the user's shell, so it
+    records a suppression marker instead. ``credential_pool`` honours that
+    marker when seeding — without the gate there, "the removal is silently
+    undone on the next load_pool() call whenever the var is still exported by
+    the shell".
+
+    The auxiliary client's env fallback is the same hole one layer up: a
+    suppressed source is precisely what makes the pool come back empty, which
+    is the condition for reaching the fallback at all. Reading the raw env var
+    there hands back the credential the user just removed.
+    """
+    try:
+        from hermes_cli.auth import is_source_suppressed
+
+        return is_source_suppressed(provider, f"env:{env_var}")
+    except Exception:
+        return False
+
+
 # ── Codex Responses → chat.completions adapter ─────────────────────────────
 # All auxiliary consumers call client.chat.completions.create(**kwargs) and
 # read response.choices[0].message.content. This adapter translates those
@@ -2891,7 +2913,11 @@ def _try_openrouter(explicit_api_key: str = None, model: str = None) -> Tuple[Op
         # the OPENROUTER_API_KEY env-var path rather than failing outright.
         logger.debug("Auxiliary client: OpenRouter pool exhausted, trying OPENROUTER_API_KEY")
 
-    or_key = explicit_api_key or _scoped_key_env("OPENROUTER_API_KEY")
+    # An explicit key from the caller outranks the marker — it names the
+    # credential to use rather than falling back to the ambient one.
+    or_key = explicit_api_key
+    if not or_key and not _env_source_suppressed("openrouter", "OPENROUTER_API_KEY"):
+        or_key = _scoped_key_env("OPENROUTER_API_KEY")
     if not or_key:
         _mark_provider_unhealthy("openrouter", ttl=60)
         return None, None
@@ -2908,6 +2934,11 @@ def _describe_openrouter_unavailable() -> str:
             return "OpenRouter credential pool has no usable entries (credentials may be exhausted)"
         if not _pool_runtime_api_key(entry):
             return "OpenRouter credential pool entry is missing a runtime API key"
+    if _env_source_suppressed("openrouter", "OPENROUTER_API_KEY"):
+        # Distinct from "not set": the var is still exported, the user just
+        # told Hermes to stop reading it. Saying "not set" would send them
+        # looking for a shell problem that isn't there.
+        return "OPENROUTER_API_KEY was removed with 'hermes auth remove'"
     if not _scoped_key_env("OPENROUTER_API_KEY"):
         return "OPENROUTER_API_KEY not set"
     return "no usable OpenRouter credentials found"
