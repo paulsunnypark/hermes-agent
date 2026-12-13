@@ -2252,12 +2252,12 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None, 
         if or_key:
             base_url = override_url or _pool_runtime_base_url(entry, OPENROUTER_BASE_URL) or OPENROUTER_BASE_URL
             logger.debug("Auxiliary client: OpenRouter via pool")
-            return _create_openai_client(
-                api_key=or_key, base_url=base_url, default_headers=build_or_headers()
-            ), or_model
-        # Exhausted pool: fall through to OPENROUTER_API_KEY rather than fail.
+            return _create_openai_client(api_key=or_key, base_url=base_url, default_headers=build_or_headers()), or_model
         logger.debug("Auxiliary client: OpenRouter pool exhausted, trying OPENROUTER_API_KEY")
-    or_key = explicit_api_key or _scoped_key_env("OPENROUTER_API_KEY")
+    from hermes_cli.auth import is_source_suppressed
+    or_key = explicit_api_key
+    if not or_key and not is_source_suppressed("openrouter", "env:OPENROUTER_API_KEY"):
+        or_key = _scoped_key_env("OPENROUTER_API_KEY")
     if not or_key:
         _mark_provider_unhealthy(
             "openrouter", ttl=60, reason=_describe_openrouter_unavailable(or_model), level=logging.DEBUG)
@@ -2273,16 +2273,16 @@ def _describe_openrouter_unavailable(model: str | None = None) -> str:
     free_only, cfg_model = _aux_openrouter_settings()
     or_model = model or cfg_model
     if free_only and not _is_free_model(or_model):
-        return (
-            f"auxiliary.free_only rejected non-free model {or_model!r}; "
-            "the request was skipped before provider availability checks"
-        )
+        return f"auxiliary.free_only rejected non-free model {or_model!r}; the request was skipped before provider availability checks"
     pool_present, entry = _select_pool_entry("openrouter")
     if pool_present:
         if entry is None:
             return "OpenRouter credential pool has no usable entries (credentials may be exhausted)"
         if not _pool_runtime_api_key(entry):
             return "OpenRouter credential pool entry is missing a runtime API key"
+    from hermes_cli.auth import is_source_suppressed
+    if is_source_suppressed("openrouter", "env:OPENROUTER_API_KEY"):
+        return "OPENROUTER_API_KEY was removed with 'hermes auth remove'"
     if not _scoped_key_env("OPENROUTER_API_KEY"):
         return "OPENROUTER_API_KEY not set"
     return "no usable OpenRouter credentials found"

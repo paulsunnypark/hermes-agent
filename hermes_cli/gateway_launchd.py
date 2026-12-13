@@ -369,6 +369,46 @@ def service_path_prefix_entries() -> list[str]:
     return list(dict.fromkeys(entries))
 
 
+def _is_persistent_launchd_path(path: str) -> bool:
+    """Return whether a shell PATH entry is safe to bake into launchd.
+
+    launchd outlives the invoking terminal, so Codex/ChatGPT runtime paths and
+    relative entries can become dangling or point at a different process on
+    the next login. Keep only existing absolute directories and explicitly
+    reject the known ephemeral runtime prefixes.
+    """
+    if not path or path == ".":
+        return False
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        return False
+    raw = str(candidate)
+    transient_markers = (
+        "/codex.system/",
+        "/.codex/tmp/",
+        "/.cache/codex-runtimes/",
+        "/Applications/ChatGPT.app/",
+    )
+    if any(marker in raw for marker in transient_markers):
+        return False
+    try:
+        return candidate.is_dir()
+    except OSError:
+        return False
+
+
+def _persistent_launchd_path_dirs(entries: list[str]) -> list[str]:
+    """Filter, normalize and deduplicate PATH entries for a launchd plist."""
+    result: list[str] = []
+    for entry in entries:
+        if not _is_persistent_launchd_path(entry):
+            continue
+        normalized = str(Path(entry).expanduser())
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
 def generate_launchd_plist() -> str:
     from html import escape
     # Stable cwd anchor — never the volatile source checkout (same rot risk as systemd's WorkingDirectory).
@@ -384,7 +424,7 @@ def generate_launchd_plist() -> str:
     # Only the prefix may carry a store Node: a refresh run inside the gateway inherits the old plist PATH.
     store_node = str(_gw().get_hermes_home() / "tools" / "node-")
     shell_dirs = [p for p in os.environ.get("PATH", "").split(":") if p and not p.startswith(store_node)]
-    sane_path = ":".join(dict.fromkeys(priority_dirs + shell_dirs))
+    sane_path = ":".join(_persistent_launchd_path_dirs(priority_dirs + shell_dirs))
 
     # ProgramArguments (incl. --profile); the stderr wrapper keeps launchd restart semantics while timestamping
     # stderr; the osascript wrapper gives the job a Local Network identity (see launchd_program_arguments).
