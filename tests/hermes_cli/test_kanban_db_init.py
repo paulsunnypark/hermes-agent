@@ -195,6 +195,51 @@ def test_connect_reinitializes_schema_when_db_replaced_by_empty_file(tmp_path, m
     assert "tasks" in _tables(db_path)
 
 
+def test_connect_reinitializes_when_cached_db_is_truncated_in_place(tmp_path, monkeypatch):
+    """Third shape of #83445: the inode survives, so file identity can't detect it.
+
+    An in-place truncate (a restore that writes over the existing file rather
+    than replacing it) keeps device+inode unchanged, and the blank DB that
+    SQLite materializes afterwards has a valid header and a non-zero size.
+    Only querying the schema itself catches this one.
+    """
+    db_path = _default_board_db(tmp_path, monkeypatch)
+
+    with kbc.connect_closing(db_path):
+        pass
+    original_inode = db_path.stat().st_ino
+
+    # Drop the WAL sidecars, then erase only the main file's contents so the
+    # path and inode stay put.
+    for suffix in ("-wal", "-shm"):
+        db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+    with db_path.open("r+b") as handle:
+        handle.truncate(0)
+    # Materialize a valid, non-zero blank SQLite header so neither a size check
+    # nor the header probe can be what forces the reinit.
+    replacement = sqlite3.connect(str(db_path))
+    replacement.execute("PRAGMA user_version=1")
+    replacement.close()
+    assert db_path.stat().st_ino == original_inode
+    assert db_path.stat().st_size > 0
+
+    with kbc.connect_closing(db_path) as conn:
+        app_tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            if not row[0].startswith("sqlite_")
+        }
+    assert app_tables >= {
+        "tasks",
+        "task_links",
+        "task_comments",
+        "task_events",
+        "task_runs",
+        "task_attachments",
+        "kanban_notify_subs",
+    }
+
+
 def test_healthy_fast_path_stays_lock_free(tmp_path, monkeypatch):
     """The self-heal must cost nothing in steady state: an intact cached path
     still skips the cross-process init lock (#36644), and only pays for it when

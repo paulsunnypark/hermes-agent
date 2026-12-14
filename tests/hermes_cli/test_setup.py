@@ -67,6 +67,54 @@ def _write_model_config(tmp_path, provider, base_url="", model_name="test-model"
     save_config(cfg)
 
 
+def test_prompt_yes_no_ignores_replacement_chars(monkeypatch):
+    """Lossy terminal decoding must not break an otherwise clear answer.
+
+    ``_configure_stdio_error_handling`` turns an undecodable byte into
+    U+FFFD, so a valid "Y" can arrive with that character attached.
+    """
+    monkeypatch.delenv("HERMES_NONINTERACTIVE", raising=False)
+    monkeypatch.setattr("builtins.input", lambda _: "�Y")
+
+    assert setup_mod.prompt_yes_no("Continue?", default=False) is True
+
+
+def test_prompt_yes_no_retries_after_unicode_decode_error(monkeypatch):
+    """A decode error must reprompt, not abort the wizard.
+
+    Taking the default here would be worse than asking again: the wizard
+    enables things on a yes, and the user never saw their answer fail.
+    """
+    monkeypatch.delenv("HERMES_NONINTERACTIVE", raising=False)
+    responses = iter(
+        [
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            "n",
+        ]
+    )
+
+    def fake_input(_prompt):
+        response = next(responses)
+        if isinstance(response, UnicodeDecodeError):
+            raise response
+        return response
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    assert setup_mod.prompt_yes_no("Continue?", default=True) is False
+
+
+def test_prompt_returns_default_after_unicode_decode_error(monkeypatch):
+    """prompt() has no retry loop, so it falls back to the default instead
+    of exiting the process the way it does on Ctrl+C/EOF."""
+    def fake_line_input(_prompt):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr("hermes_cli.cli_output.line_input", fake_line_input)
+
+    assert setup_mod.prompt("Name?", default="hermes") == "hermes"
+
+
 def test_setup_delegates_to_select_provider_and_model(tmp_path, monkeypatch):
     """setup_model_provider calls select_provider_and_model and syncs config."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
